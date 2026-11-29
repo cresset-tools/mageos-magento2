@@ -3,7 +3,7 @@
 /**
  * Static report generator for a parallel-modules run — multi-page.
  *
- * Reads tmp/parallel-logs/*.junit.xml + diagnosis.json, writes:
+ * Reads tmp/parallel-logs/*.junit.xml + jobs.json + diagnosis.json, writes:
  *   - <baseline-repo>/baselines/<sha>.json       per-test status/time/diagnosis
  *     (the git history of these files IS the per-test history database)
  *   - <out>/<sha>/index.html                     run overview
@@ -123,6 +123,46 @@ foreach (glob("$logDir/*.junit.xml") as $junit) {
         $jobs[$slug]['ids'][] = $id;
     }
 }
+
+// A job that left no junit file (its slot reset failed, it timed out, or
+// phpunit died) has no per-test results. Without this it would vanish
+// from the report: the run looks smaller, not worse. Report it as one
+// failing entry per job, carrying why it stopped and the end of its log.
+// jobs.json is written by parallel-modules; an older run without it
+// falls back to the junit files alone.
+$ledger = json_decode((string) @file_get_contents("$logDir/jobs.json"), true) ?: [];
+foreach ($ledger as $slug => $job) {
+    if (isset($jobs[$slug])) {
+        continue;
+    }
+    $module = $job['module'] ?? str_replace('--', '/', $slug);
+    $why = match ($job['status'] ?? 'pending') {
+        'reset-failed' => 'the worker slot could not be reset to the template database, so phpunit never ran',
+        'timeout'      => 'it hit the job timeout after ' . (int) ($job['seconds'] ?? 0) . 's and was killed',
+        'finished'     => 'phpunit exited ' . ($job['exit'] ?? '?') . ' without writing results',
+        'running'      => 'the runner stopped while it was running',
+        default        => 'the runner stopped before it started',
+    };
+    $logTail = array_slice(@file("$logDir/$slug.log", FILE_IGNORE_NEW_LINES) ?: [], -40);
+    $logTail = preg_replace('/\x1b\[[0-9;]*m/', '', implode("\n", $logTail));
+    $id = "$module::(job did not complete)";
+    $tests[$id] = [
+        's'    => 'error',
+        't'    => (float) ($job['seconds'] ?? 0),
+        'file' => '',
+        'line' => 0,
+        'msg'  => "No results for $module: $why."
+            . ($logTail !== '' ? "\n\nEnd of tmp/parallel-logs/$slug.log:\n$logTail" : ''),
+        'job'  => $slug,
+        'incomplete' => true,
+    ];
+    $diagnosis[$id] ??= ['diagnosis' => 'job-incomplete'];
+    $jobs[$slug] = [
+        'tests' => 0, 'failures' => 0, 'errors' => 1, 'skipped' => 0,
+        'time' => (float) ($job['seconds'] ?? 0), 'ids' => [$id],
+    ];
+}
+
 if (!$tests) {
     fwrite(STDERR, "no junit files found in $logDir\n");
     exit(1);
@@ -293,7 +333,7 @@ td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;font-weight:600}
 .b-deterministic{background:#c62828;color:#fff}.b-flaky{background:#ef6c00;color:#fff}
 .b-context-dependent{background:#f9a825;color:#222}.b-undiagnosed,.b-crash-on-rerun{background:#78909c;color:#fff}
-.b-new{background:#4a148c;color:#fff}
+.b-new{background:#4a148c;color:#fff}.b-job-incomplete{background:#7f0000;color:#fff}
 .fail{background:#fff;border:1px solid #e2e5ea;border-radius:8px;padding:12px 16px;margin:10px 0}
 .fail h3{margin:0 0 6px;font-size:13.5px;font-family:ui-monospace,monospace;word-break:break-all}
 pre.msg{background:#20242c;color:#e6e8ee;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px;max-height:260px}
@@ -344,7 +384,7 @@ $pageOpen = function (string $title, string $crumb) use ($css): string {
 $failing = array_filter($tests, fn ($t) => $t['s'] === 'fail' || $t['s'] === 'error');
 uksort($failing, function ($a, $b) use ($diagnosis) {
     $rank = fn ($id) => match ($diagnosis[$id]['diagnosis'] ?? 'undiagnosed') {
-        'deterministic' => 0, 'flaky' => 1, 'context-dependent' => 2, default => 3,
+        'job-incomplete' => -1, 'deterministic' => 0, 'flaky' => 1, 'context-dependent' => 2, default => 3,
     };
     return [$rank($a), $a] <=> [$rank($b), $b];
 });
@@ -552,7 +592,8 @@ if (count($skipGroups) > 40) {
 }
 $p .= '</table>';
 
-$slowest = $tests;
+// A job that did not complete has a job's duration, not a test's.
+$slowest = array_filter($tests, fn ($t) => empty($t['incomplete']));
 uasort($slowest, fn ($a, $b) => $b['t'] <=> $a['t']);
 $p .= '<h2>Slowest tests</h2><table><tr><th class=num>seconds</th><th>test</th></tr>';
 foreach (array_slice($slowest, 0, 20, true) as $id => $t) {
