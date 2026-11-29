@@ -20,7 +20,10 @@
  *   bougie run -- php bin/parallel-modules -p 16            # all modules
  *   bougie run -- php bin/parallel-modules -p 8 Cms Tax     # a subset
  *
- * Logs land in tmp/parallel-logs/<Module>.log.
+ * Logs land in tmp/parallel-logs/<Module>.log. tmp/parallel-logs/jobs.json
+ * lists every job of the run and how it ended, so the report can show a
+ * job that left no junit file (failed reset, timeout, crash) as a failure
+ * instead of silently dropping it.
  */
 
 $workers = 8;
@@ -117,6 +120,24 @@ if (!$queue) {
 }
 printf("%d jobs, %d workers, timeout %ds default\n", count($queue), $workers, $timeout);
 
+// Exit status of a job whose slot could not be reset (EX_TEMPFAIL).
+const RESET_FAILED   = 75;
+const RESET_ATTEMPTS = 3;
+
+// Every job of this run, keyed by log slug. Written up front and after
+// each job, so a runner killed mid-run still leaves the unfinished jobs
+// marked as such. Replaced atomically: the report may read it at any time.
+$jobLedger = [];
+foreach ($queue as $module) {
+    $jobLedger[str_replace('/', '--', $module)] = ['module' => $module, 'status' => 'pending'];
+}
+$writeLedger = static function () use (&$jobLedger, $logDir): void {
+    $tmp = "$logDir/.jobs.json." . getmypid() . '.tmp';
+    file_put_contents($tmp, json_encode($jobLedger, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+    rename($tmp, "$logDir/jobs.json");
+};
+$writeLedger();
+
 // Between modules a slot's database is reset to template state with a
 // data-only script: DELETE every table + replay the template dump's
 // INSERTs + re-add this worker's search-prefix rows, one FK-checks-off
@@ -210,8 +231,21 @@ while ($queue || $running) {
         // AUTO_INCREMENT counters, and sandbox var/ (see reset-worker).
         // Unconditional so a run is immune to whatever state the previous
         // run (or a crashed module) left on the slot; ~0.5s per module.
-        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg("$root/bin/reset-worker")
-            . ' ' . $slot . ' && ' . $cmd;
+        //
+        // A failed reset is retried as a whole: reset-worker re-reads the
+        // live schema each time (and falls back to reloading the dump if
+        // a half-applied attempt dropped template tables), so a rerun is
+        // safe where replaying one failed statement file is not. The
+        // failures seen in practice are transient — the client briefly
+        // unable to reach the server — and a job whose reset fails for
+        // good exits RESET_FAILED without running phpunit.
+        $reset = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg("$root/bin/reset-worker") . ' ' . $slot;
+        $gaveUp = escapeshellarg("parallel-modules: reset of slot $slot failed " . RESET_ATTEMPTS
+            . " times, not running $module");
+        $cmd = 'n=1; until ' . $reset . '; do'
+            . ' if [ "$n" -ge ' . RESET_ATTEMPTS . ' ]; then echo ' . $gaveUp . '; exit ' . RESET_FAILED . '; fi;'
+            . ' echo "parallel-modules: reset attempt $n failed, retrying in ${n}s"; sleep "$n"; n=$((n + 1));'
+            . ' done; ' . $cmd;
         $proc = proc_open(
             $cmd,
             [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'w'], 2 => ['redirect', 1]],
@@ -219,7 +253,12 @@ while ($queue || $running) {
             $root,
             $baseEnv + ['TEST_TOKEN' => (string) $slot]
         );
-        $running[$slot] = ['proc' => $proc, 'module' => $module, 'started' => microtime(true), 'log' => $log];
+        $running[$slot] = [
+            'proc' => $proc, 'module' => $module, 'slug' => $slug, 'started' => microtime(true), 'log' => $log,
+        ];
+        $jobLedger[$slug]['status'] = 'running';
+        $jobLedger[$slug]['slot']   = $slot;
+        $writeLedger();
     }
 
     usleep(300_000);
@@ -230,6 +269,9 @@ while ($queue || $running) {
         if ($status['running'] && $elapsed > $jobs[$job['module']]['timeout']) {
             proc_terminate($job['proc'], 9);
             $results[$job['module']] = [$elapsed, -1, 'TIMED OUT after ' . round($elapsed) . 's'];
+            $jobLedger[$job['slug']] += ['exit' => -1, 'seconds' => round($elapsed, 1)];
+            $jobLedger[$job['slug']]['status'] = 'timeout';
+            $writeLedger();
             printf("[%4ds] %-28s slot %-2d TIMED OUT\n", (int) (microtime(true) - $wallStart), $job['module'], $slot);
             proc_close($job['proc']);
             unset($running[$slot]);
@@ -239,6 +281,11 @@ while ($queue || $running) {
             proc_close($job['proc']);
             $summary = $summaryOf($job['log']);
             $results[$job['module']] = [$elapsed, $status['exitcode'], $summary];
+            $jobLedger[$job['slug']] += [
+                'exit' => $status['exitcode'], 'seconds' => round($elapsed, 1), 'summary' => $summary,
+            ];
+            $jobLedger[$job['slug']]['status'] = $status['exitcode'] === RESET_FAILED ? 'reset-failed' : 'finished';
+            $writeLedger();
             printf(
                 "[%4ds] %-28s slot %-2d %6.1fs  exit %-2d %s\n",
                 (int) (microtime(true) - $wallStart),
