@@ -9,6 +9,8 @@
  *   - <out>/<sha>/index.html                     run overview
  *   - <out>/<sha>/jobs/<slug>.html               full test listing per job
  *   - <out>/index.html                           runs index
+ *   - <out>/credits.html                         who fixed which tests
+ *   - <baseline-repo>/fixes.json                 the fix ledger behind it
  *
  * No dependencies: highlighting via highlight_string(), sparklines from
  * the last 30 baseline files.
@@ -33,6 +35,7 @@ if (!$sha || !$out || !$baseDir) {
     exit(2);
 }
 $root   = dirname(__DIR__);
+require __DIR__ . '/lib/fix-ledger.php';
 $logDir = "$root/tmp/parallel-logs";
 @mkdir("$out/$sha/jobs", 0755, true);
 @mkdir("$baseDir/baselines", 0755, true);
@@ -188,6 +191,24 @@ if ($record) {
         "$baseDir/baselines/$runId.json",
         json_encode(['schema' => 2, 'sha' => $sha, 'date' => $now, 'tests' => $baselineTests]) . "\n"
     );
+}
+
+// ---- fix ledger -----------------------------------------------------------------
+// The runner commits the baseline repo after this script, so the backfill
+// (first use only) sees every run but this one, which is added next.
+$ledger = new FixLedger("$baseDir/fixes.json", dirname($root, 2));
+if (!$ledger->exists()) {
+    $ledger->backfill($baseDir);
+}
+if ($record) {
+    $ledger->add($runId, ['sha' => $sha, 'date' => $now, 'tests' => $baselineTests]);
+}
+$ledger->save();
+$fixesHere = [];   // test id => this commit's fix, for the run page
+foreach ($ledger->fixes() as $fx) {
+    if ($fx['sha'] === $sha && $fx['status'] !== 'revoked') {
+        $fixesHere[$fx['test']] = $fx;
+    }
 }
 
 $runTime = fn (string $f): string => preg_match('/-(\d{14})\.json$/', $f, $m) ? $m[1] : '0';
@@ -367,6 +388,8 @@ tr.sub td{background:#fafbfc;color:#8a93a3;font-size:12px}
 tr.sub a{color:#7a90b5;text-decoration:none}
 tr.sub a:hover{text-decoration:underline}
 tr.sub .dim code{color:#7a90b5}
+.credit{font:11.5px system-ui,sans-serif;color:#5c6675;margin:2px 0 0}
+.credit a{color:#25508f}
 .flakeh{color:#ef6c00}
 .flakeh small{color:#8a93a3;font-weight:400;font-size:12.5px}
 ul.flakelist{margin:0;padding:0;list-style:none}
@@ -378,6 +401,35 @@ CSS;
 $pageOpen = function (string $title, string $crumb) use ($css): string {
     return "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
         . '<title>' . h($title) . "</title><style>$css</style><main><div class=crumb>$crumb</div>";
+};
+
+// ---- credit ----------------------------------------------------------------------
+$methodLabel = [
+    'only-commit' => 'the only commit in the range',
+    'only-candidate' => 'the only commit that could affect it',
+    'touched-test' => 'changed the test',
+    'touched-module-tests' => "changed the module's tests",
+    'touched-test-framework' => 'changed the test framework',
+    'touched-module' => 'changed the module',
+];
+$commitLink = function (string $c) use ($ledger): string {
+    $m = $ledger->commit($c) ?? ['author' => '?', 'subject' => '', 'pr' => null];
+    $url = 'https://github.com/mage-os/mageos-magento2/'
+        . ($m['pr'] ? 'pull/' . $m['pr'] : "commit/$c");
+    return '<a href="' . h($url) . '" title="' . h($m['subject']) . '">'
+        . h($m['pr'] ? '#' . $m['pr'] : substr($c, 0, 10)) . '</a> ' . h($m['author']);
+};
+// One line of credit for a fix: the commit, or the candidates.
+$creditFor = function (array $fx) use ($commitLink): string {
+    if (!$fx['commits']) {
+        return 'unknown';
+    }
+    if ($fx['method'] === 'ambiguous') {
+        $shown = array_map($commitLink, array_slice($fx['commits'], 0, 3));
+        $more = count($fx['commits']) - count($shown);
+        return 'one of ' . implode(', ', $shown) . ($more ? " +$more" : '');
+    }
+    return (isset(FixLedger::CERTAIN[$fx['method']]) ? '' : 'likely ') . $commitLink($fx['commits'][0]);
 };
 
 // ---- classify ------------------------------------------------------------------
@@ -482,7 +534,7 @@ $p .= '<h1>mageos-magento2 <code>' . h(substr($sha, 0, 12)) . '</code></h1>';
 $p .= '<p>' . h(date('Y-m-d H:i T'))
     . ($sameCommitPrev ? ' · latest of several runs of this commit (<a href="../index.html">see all</a>)' : '')
     . ' · <a href="https://github.com/mage-os/mageos-magento2/commit/'
-    . h($sha) . '">commit on GitHub</a></p>';
+    . h($sha) . '">commit on GitHub</a> · <a href="../credits.html">who fixed which tests</a></p>';
 $p .= '<div class=tot>'
     . '<div><b>' . number_format($totTests) . '</b>tests</div>'
     . '<div><b style="color:' . ($totFail ? '#c62828' : '#2e7d32') . '">' . $totFail . '</b>failing</div>'
@@ -506,7 +558,9 @@ if ($prev && ($fixed || $regressed || $nowSkipped || $unskipped)) {
     if ($fixed) {
         $p .= '<ul>';
         foreach ($fixed as $id => $pt) {
-            $p .= '<li>' . $linkRow($id) . ' <span class="was s-' . h($pt['s']) . '">was ' . h($pt['s']) . '</span></li>';
+            $fx = $fixesHere[$id] ?? null;
+            $p .= '<li>' . $linkRow($id) . ' <span class="was s-' . h($pt['s']) . '">was ' . h($pt['s']) . '</span>'
+                . ($fx ? '<div class=credit>fixed by ' . $creditFor($fx) . '</div>' : '') . '</li>';
         }
         $p .= '</ul>';
     } else {
@@ -727,7 +781,7 @@ foreach ($pages as $pi => $pageGroups) {
         . '<p class=hint><b>newly failing / passing</b> = what changed vs the previous <em>commit</em> '
         . '(stable across re-runs). <b>flaky</b> = tests that flipped pass&harr;fail between re-runs of '
         . 'the <em>same</em> commit &mdash; identical code, so definitive flakes. Re-runs are grouped '
-        . 'under their commit.</p>'
+        . 'under their commit. <a href="credits.html">Who fixed which tests</a>.</p>'
         . $pager($pn)
         . '<div style="overflow-x:auto"><table><tr><th>date</th><th>commit</th><th class=num>tests</th>'
         . '<th class=num>failing</th><th class=num>newly failing</th><th class=num>newly passing</th>'
@@ -756,6 +810,97 @@ foreach ($pages as $pi => $pageGroups) {
     $idx .= '</table></div>' . $pager($pn) . '</main>';
     file_put_contents("$out/" . $pageFile($pn), $idx);
 }
+
+// ---- credits ------------------------------------------------------------------------
+// Rebuilt from the ledger every run. Data sets of one test method are one
+// line: a fix rarely repairs one data set and not its siblings, and listing
+// each would bury the methods.
+$byChange = [];   // commit sha, or "from..to" when not pinned down => group
+foreach (array_reverse($ledger->fixes()) as $fx) {
+    if ($fx['status'] === 'revoked') {
+        continue;
+    }
+    $pinned = $fx['commits'] && $fx['method'] !== 'ambiguous';
+    $key = $pinned ? $fx['commits'][0] : $fx['from'] . '..' . $fx['sha'];
+    $g = &$byChange[$key];
+    $g ??= ['fx' => $fx, 'pinned' => $pinned, 'tests' => []];
+    $method = preg_replace('/ with data set .*$/s', '', $fx['test']);
+    $g['tests'][$method]['n'] = ($g['tests'][$method]['n'] ?? 0) + 1;
+    $g['tests'][$method]['pending'] = ($g['tests'][$method]['pending'] ?? false) || $fx['status'] === 'pending';
+    unset($g);
+}
+$authors = [];
+foreach ($byChange as $c => $g) {
+    if ($g['pinned']) {
+        $a = $ledger->commit($c)['author'] ?? '?';
+        $authors[$a]['tests'] = ($authors[$a]['tests'] ?? 0) + count($g['tests']);
+        $authors[$a]['changes'][] = $c;
+    }
+}
+uasort($authors, fn ($x, $y) => $y['tests'] <=> $x['tests']);
+
+$cp = $pageOpen('mageos-magento2 · who fixed which tests', '<a href="index.html">runs</a> › credits');
+$cp .= '<h1>Who fixed which tests</h1>'
+    . '<p class=hint>A test counts as fixed when it failed in at least two runs and then passed on a later '
+    . 'commit; it is confirmed once the next run passes too. The fix landed between the last failing and '
+    . 'the first passing commit. When that range holds several commits, the credited one is the only commit '
+    . 'that could affect the test, or the one that changed its test file (both certain), or the one that '
+    . "changed the module's tests, the test framework or the module (marked <i>likely</i>). Otherwise all "
+    . 'candidates are listed. Tests whose data sets were fixed together count once.</p>';
+if (!$byChange) {
+    $cp .= '<p>No fixes recorded yet.</p>';
+}
+if ($authors) {
+    $cp .= '<h2>By author</h2><table><tr><th>author</th><th class=num>tests fixed</th><th>changes</th></tr>';
+    foreach ($authors as $a => $r) {
+        $cp .= '<tr><td>' . h($a) . '</td><td class=num>' . $r['tests'] . '</td><td>'
+            . implode(', ', array_map(function (string $c) use ($ledger): string {
+                $pr = $ledger->commit($c)['pr'] ?? null;
+                return '<a href="#c-' . h($c) . '">' . h($pr ? "#$pr" : substr($c, 0, 10)) . '</a>';
+            }, $r['changes']))
+            . '</td></tr>';
+    }
+    $cp .= '</table>';
+}
+$testList = function (array $tests, string $sha): string {
+    $l = '<ul class=flakelist>';
+    foreach ($tests as $m => $t) {
+        $l .= '<li><a href="' . h($sha) . '/index.html">' . h($m) . '</a>'
+            . ($t['n'] > 1 ? ' <span class=rerun>' . $t['n'] . ' data sets</span>' : '')
+            . ($t['pending'] ? ' <span class=rerun>(awaiting the next run)</span>' : '') . '</li>';
+    }
+    return $l . '</ul>';
+};
+$runLink = fn (array $fx): string => '<a href="' . h($fx['sha']) . '/index.html">'
+    . h(substr($fx['date'], 0, 10)) . '</a>';
+$pinnedGroups = array_filter($byChange, fn ($g) => $g['pinned']);
+if ($pinnedGroups) {
+    $cp .= '<h2>By change</h2>';
+    foreach ($pinnedGroups as $c => $g) {
+        $m = $ledger->commit($c) ?? ['subject' => '', 'author' => '?'];
+        $cp .= '<div class=fail id="c-' . h($c) . '"><h3>' . h($m['subject'] ?: $c) . '</h3>'
+            . '<p class=credit>' . $commitLink($c) . ' · '
+            . (isset(FixLedger::CERTAIN[$g['fx']['method']]) ? '' : '<i>likely</i>: ')
+            . h($methodLabel[$g['fx']['method']] ?? $g['fx']['method']) . ' · first passing run '
+            . $runLink($g['fx']) . '</p>' . $testList($g['tests'], $g['fx']['sha']) . '</div>';
+    }
+}
+$open = array_filter($byChange, fn ($g) => !$g['pinned']);
+if ($open) {
+    $cp .= '<h2>Not pinned down</h2>';
+    foreach ($open as $g) {
+        $fx = $g['fx'];
+        $cp .= '<div class=fail><p class=credit>Fixed between <code>' . h(substr($fx['from'], 0, 10))
+            . '</code> and <code>' . h(substr($fx['sha'], 0, 10)) . '</code> (first passing run '
+            . $runLink($fx) . ')' . ($fx['commits']
+                ? ', by one of:</p><ul class=flakelist>'
+                    . implode('', array_map(fn ($c) => '<li>' . $commitLink($c) . ' <span class=rerun>'
+                        . h($ledger->commit($c)['subject'] ?? '') . '</span></li>', $fx['commits'])) . '</ul>'
+                : '; the range is not on main.</p>')
+            . $testList($g['tests'], $fx['sha']) . '</div>';
+    }
+}
+file_put_contents("$out/credits.html", $cp . '</main>');
 
 printf(
     "report: %s/%s/index.html  (%d tests, %d failing, %d new, %d fixed, %d flaky, %d runs listed, %d job pages)\n",
