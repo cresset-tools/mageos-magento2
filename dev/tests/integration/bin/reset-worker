@@ -3,12 +3,16 @@
 /**
  * Reset a worker slot's database and sandbox var/ to template state.
  *
- * Called by bin/parallel-modules between modules on a slot. Three steps,
- * ~0.5s total where a dump reload costs ~15s (426 CREATE TABLEs are
- * DDL-bound and don't parallelize):
+ * Called by bin/parallel-modules between modules on a slot, and with
+ * --db-only (steps 1 and 2) by FastRestoreMysql whenever a test asks the
+ * framework to restore the database from the dump. Three steps, ~0.5s
+ * total where a dump reload costs ~15s (350 CREATE TABLEs are DDL-bound
+ * and don't parallelize):
  *
- *   1. Data-only SQL reset: DELETE every table + replay the template
- *      dump's INSERTs + this worker's search-prefix rows, one
+ *   1. Data-only SQL reset: rebuild the few tables whose structure a
+ *      test changed (per-table schema fingerprints, bin/lib), DROP the
+ *      tables tests created, DELETE every other table, then replay the
+ *      template dump's INSERTs + this worker's search-prefix rows, one
  *      FK-checks-off transaction (.reset-t<slot>.sql, written by
  *      parallel-modules).
  *   2. Restore drifted AUTO_INCREMENT counters. Magento fixtures assume
@@ -22,9 +26,13 @@
  */
 
 $slot = (int) ($argv[1] ?? 0);
+// --db-only: just the database (step 1 and 2), for the framework's own
+// mid-module restores (see FastRestoreMysql). The rest is per-module
+// worker state that a test in progress still relies on.
+$dbOnly = in_array('--db-only', $argv, true);
 $base   = getenv('BOUGIE_SERVICE_MARIADB_DATABASE');
 if ($slot < 1 || !$base) {
-    fwrite(STDERR, "usage: reset-worker <slot>, under `bougie run`\n");
+    fwrite(STDERR, "usage: reset-worker <slot> [--db-only], under `bougie run`\n");
     exit(2);
 }
 
@@ -70,7 +78,46 @@ foreach (array_filter(array_map('trim', explode("\n", $triggers))) as $trigger) 
 $liveTables = array_filter(array_map('trim', explode("\n", $live)));
 $missing = array_diff(array_keys($templateTables), $liveTables);
 $preFile = "$logDir/.reconcile-t$slot.sql";
-if ($missing) {
+$ddl = json_decode((string) @file_get_contents("$logDir/.template-ddl.json"), true);
+$templateSchema = json_decode((string) @file_get_contents("$logDir/.template-schema.json"), true);
+if ($ddl && $templateSchema) {
+    // Rebuild only the template tables whose structure differs from the
+    // template — or that are gone (indexer table swaps and price-index
+    // dimension modes drop and rename them; a server killed mid-DDL
+    // loses the table a TRUNCATE was rebuilding) — from their own
+    // CREATE TABLE. Empty the rest. Recreating every table instead is
+    // what a dump reload does, ~15 s of DDL each time.
+    $fingerprint = require "$root/bin/lib/schema-fingerprint.php";
+    $liveSchema = $fingerprint(static fn (string $sql): string => $run(
+        '-N ' . escapeshellarg($db) . ' -e ' . escapeshellarg($sql)
+    ));
+    $rebuild = $missing;
+    foreach ($liveTables as $liveTable) {
+        if (!isset($templateTables[$liveTable])) {
+            // Mid-module (--db-only), leave tables the module created
+            // alone, as the dump reload this replaces does: the running
+            // process remembers them (flat indexer tables, for one) and
+            // fails on a table that vanished under it.
+            if (!$dbOnly) {
+                $pre .= "DROP TABLE `$liveTable`;\n";
+            }
+        } elseif (($liveSchema[$liveTable] ?? null) !== ($templateSchema[$liveTable] ?? null)) {
+            $pre .= "DROP TABLE `$liveTable`;\n";
+            $rebuild[] = $liveTable;
+        } else {
+            $pre .= "DELETE FROM `$liveTable`;\n";
+        }
+    }
+    foreach ($rebuild as $table) {
+        $pre .= $ddl[$table];
+    }
+    if ($rebuild) {
+        fwrite(STDERR, "reset-worker: slot $slot: rebuilt " . count($rebuild) . ' table(s): '
+            . implode(', ', array_slice($rebuild, 0, 8)) . (count($rebuild) > 8 ? ', …' : '') . "\n");
+    }
+    file_put_contents($preFile, $pre);
+    $run(escapeshellarg($db), $preFile);
+} elseif ($missing) {
     // Template tables have vanished (e.g. the server was killed mid-DDL,
     // which loses the table a TRUNCATE was rebuilding): the incremental
     // reset can't recover schema, so drop everything and reload the
@@ -110,6 +157,9 @@ foreach (array_filter(explode("\n", $current)) as $line) {
 }
 if ($alters !== '') {
     $run(escapeshellarg($db) . ' -e ' . escapeshellarg($alters));
+}
+if ($dbOnly) {
+    exit(0);
 }
 
 // AMQP hygiene, all scoped to this worker. Leaked queue:consumers:start
