@@ -208,9 +208,30 @@ $summaryOf = static function (string $logFile): string {
     return '(no summary — see log)';
 };
 
+// Slots whose reset failed for good. A slot that can't be reset stays
+// broken for the rest of the run (seen: a table InnoDB can't drop until
+// the server restarts), and handing it the next job just fails that job
+// in seconds too — one bad slot once ate the last 15 jobs of a run. So
+// the slot is retired and its job goes back to the front of the queue
+// for a healthy slot.
+$retired = [];
+
 while ($queue || $running) {
+    if ($queue && !$running && count($retired) === $workers) {
+        // Nothing left to run them on: record them, don't spin.
+        foreach ($queue as $module) {
+            $slug = str_replace('/', '--', $module);
+            $results[$module] = [0.0, RESET_FAILED, 'not run: every slot retired'];
+            $jobLedger[$slug] += ['exit' => RESET_FAILED, 'seconds' => 0.0];
+            $jobLedger[$slug]['status'] = 'reset-failed';
+            printf("  %-28s not run: every slot retired\n", $module);
+        }
+        $writeLedger();
+        $queue = [];
+        break;
+    }
     for ($slot = 1; $slot <= $workers && $queue; $slot++) {
-        if (isset($running[$slot])) {
+        if (isset($running[$slot]) || isset($retired[$slot])) {
             continue;
         }
         $module = array_shift($queue);
@@ -277,6 +298,33 @@ while ($queue || $running) {
             unset($running[$slot]);
             continue;
         }
+        if (!$status['running'] && $status['exitcode'] === RESET_FAILED) {
+            proc_close($job['proc']);
+            $retired[$slot] = true;
+            array_unshift($queue, $job['module']);
+            $jobLedger[$job['slug']]['status'] = 'pending';
+            unset($jobLedger[$job['slug']]['slot']);
+            $writeLedger();
+            // The job's log is about to be reused by its rerun; keep why
+            // the slot failed in the run output instead.
+            $why = array_filter(
+                @file($job['log'], FILE_IGNORE_NEW_LINES) ?: [],
+                static fn ($l) => str_starts_with($l, 'ERROR') || str_starts_with($l, 'reset-worker:')
+            );
+            printf(
+                "[%4ds] slot %-2d retired: reset failed %d times; requeued %s (%d slot(s) left)\n",
+                (int) (microtime(true) - $wallStart),
+                $slot,
+                RESET_ATTEMPTS,
+                $job['module'],
+                $workers - count($retired)
+            );
+            foreach (array_slice(array_unique($why), -4) as $line) {
+                echo "         $line\n";
+            }
+            unset($running[$slot]);
+            continue;
+        }
         if (!$status['running']) {
             proc_close($job['proc']);
             $summary = $summaryOf($job['log']);
@@ -284,7 +332,7 @@ while ($queue || $running) {
             $jobLedger[$job['slug']] += [
                 'exit' => $status['exitcode'], 'seconds' => round($elapsed, 1), 'summary' => $summary,
             ];
-            $jobLedger[$job['slug']]['status'] = $status['exitcode'] === RESET_FAILED ? 'reset-failed' : 'finished';
+            $jobLedger[$job['slug']]['status'] = 'finished';
             $writeLedger();
             printf(
                 "[%4ds] %-28s slot %-2d %6.1fs  exit %-2d %s\n",
@@ -315,6 +363,10 @@ uasort($results, static fn ($a, $b) => $b[0] <=> $a[0]);
 echo "slowest:\n";
 foreach (array_slice($results, 0, 10, true) as $m => $r) {
     printf("  %6.1fs  %s\n", $r[0], $m);
+}
+if ($retired) {
+    ksort($retired);
+    printf("\nretired slot(s): %s (reset failed; their jobs ran elsewhere)\n", implode(', ', array_keys($retired)));
 }
 if ($bad) {
     printf("\n%d module(s) not clean:\n", count($bad));
