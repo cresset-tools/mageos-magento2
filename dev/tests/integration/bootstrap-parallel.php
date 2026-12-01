@@ -32,9 +32,19 @@ if ($amqpVhost && !defined('RABBITMQ_VIRTUALHOST')) {
 // deployTestModules patch). Once deployed, bootstraps are sandbox-local
 // and safe to run concurrently — skip the lock so module starts don't
 // convoy behind each other.
+// Once bootstrapped, database restores go through the slot's fast reset
+// instead of a full dump reload (see FastRestoreMysql).
+$installFastRestore = static function (): void {
+    if (TESTS_PARALLEL_THREAD > 0) {
+        \Magento\TestFramework\Db\FastRestoreMysql::install(
+            \Magento\TestFramework\Helper\Bootstrap::getInstance()->getBootstrap()->getApplication()
+        );
+    }
+};
 $deployed = glob(dirname(__DIR__, 3) . '/app/code/Magento/TestModule*/registration.php', GLOB_NOSORT);
 if ($deployed) {
     require __DIR__ . '/framework/bootstrap.php';
+    $installFastRestore();
     return;
 }
 
@@ -50,3 +60,4 @@ try {
     flock($lock, LOCK_UN);
     fclose($lock);
 }
+$installFastRestore();
