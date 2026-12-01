@@ -151,14 +151,24 @@ $dump   = "$root/tmp/sandbox-0-$hash/setup_dump_$base.sql";
 $inserts = [];
 $autoinc = [];
 $templateTables = [];
+$ddl = [];       // table => its CREATE TABLE statement, for rebuilding one table
+$inDdl = false;
 $in = false;
 $table = null;
 foreach (file($dump) as $line) {
     if (preg_match('/^CREATE TABLE `(.+)`/', $line, $m)) {
         $table = $m[1];
         $templateTables[] = $table;
+        $inDdl = true;
+        $ddl[$table] = '';
     } elseif ($table !== null && preg_match('/^\) ENGINE=.* AUTO_INCREMENT=(\d+)/', $line, $m)) {
         $autoinc[$table] = (int) $m[1];
+    }
+    if ($inDdl) {
+        $ddl[$table] .= $line;
+        if (str_ends_with(rtrim($line), ';')) {
+            $inDdl = false;
+        }
     }
     if (str_starts_with($line, 'INSERT INTO')) {
         $in = true;
@@ -172,6 +182,31 @@ foreach (file($dump) as $line) {
 }
 file_put_contents("$logDir/.autoinc.json", json_encode($autoinc));
 file_put_contents("$logDir/.template-tables.json", json_encode($templateTables));
+file_put_contents("$logDir/.template-ddl.json", json_encode($ddl));
+// Template structure, read from the install database the dump came from.
+// Only the dumped tables: steps after the dump (the template smoke test)
+// add more tables there. reset-worker rebuilds a slot table from $ddl
+// when its fingerprint differs from this one, or when it is missing.
+$fingerprint = require "$root/bin/lib/schema-fingerprint.php";
+$mariadb = 'bougie service exec mariadb -- --user=' . escapeshellarg(trim((string) shell_exec('id -un')))
+    . ' -N ' . escapeshellarg($base) . ' -e ';
+$templateSchema = array_intersect_key(
+    $fingerprint(static function (string $sql) use ($mariadb): string {
+        exec($mariadb . escapeshellarg($sql), $out, $rc);
+        if ($rc !== 0) {
+            fwrite(STDERR, "parallel-modules: reading the template schema failed (rc=$rc)\n");
+            exit(1);
+        }
+        return implode("\n", $out);
+    }),
+    $ddl
+);
+if (count($templateSchema) !== count($ddl)) {
+    fwrite(STDERR, 'parallel-modules: template database lacks '
+        . implode(', ', array_keys(array_diff_key($ddl, $templateSchema))) . "\n");
+    exit(1);
+}
+file_put_contents("$logDir/.template-schema.json", json_encode($templateSchema));
 // The DELETE statements are generated per worker at reset time (see
 // reset-worker) — a static list goes stale as tests create per-store
 // index tables. This file holds only the schema-independent replay.
