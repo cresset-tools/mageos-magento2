@@ -196,7 +196,7 @@ if ($record) {
 // ---- fix ledger -----------------------------------------------------------------
 // The runner commits the baseline repo after this script, so the backfill
 // (first use only) sees every run but this one, which is added next.
-$ledger = new FixLedger("$baseDir/fixes.json", dirname($root, 2));
+$ledger = new FixLedger("$baseDir/fixes.json", dirname($root, 3));
 if (!$ledger->exists()) {
     $ledger->backfill($baseDir);
 }
@@ -411,6 +411,17 @@ $methodLabel = [
     'touched-module-tests' => "changed the module's tests",
     'touched-test-framework' => 'changed the test framework',
     'touched-module' => 'changed the module',
+    'bisected' => 'found by bisecting',
+];
+// Why bisect-fixes could not pin a fix down.
+$bisectNote = [
+    'needs-suite' => 'It only failed alongside the rest of its job, so it cannot be bisected one test at a time.',
+    'undiagnosed' => 'Its failures predate failure diagnosis, so it was not bisected.',
+    'not-reproducible' => "Run on its own with today's harness, it does not fail before and pass after this range: "
+        . 'probably fixed in the test environment rather than by one of these commits.',
+    'broken' => "The failing commit no longer builds with today's harness, so it could not be bisected.",
+    'narrowed' => "Bisecting narrowed it to these; the commits between them didn't build or run.",
+    'not-on-main' => 'The range is not on main.',
 ];
 $commitLink = function (string $c) use ($ledger): string {
     $m = $ledger->commit($c) ?? ['author' => '?', 'subject' => '', 'pr' => null];
@@ -897,6 +908,8 @@ if ($open) {
                     . implode('', array_map(fn ($c) => '<li>' . $commitLink($c) . ' <span class=rerun>'
                         . h($ledger->commit($c)['subject'] ?? '') . '</span></li>', $fx['commits'])) . '</ul>'
                 : '; the range is not on main.</p>')
+            . (isset($fx['bisect']['result'], $bisectNote[$fx['bisect']['result']])
+                ? '<p class=credit><i>' . h($bisectNote[$fx['bisect']['result']]) . '</i></p>' : '')
             . $testList($g['tests'], $fx['sha']) . '</div>';
     }
 }
