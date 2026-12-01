@@ -25,12 +25,18 @@
  * integration tests; it changed the integration test framework; it
  * changed the module's code. A rule that matches several commits narrows
  * the candidates to those, and the fix is listed as "one of these" rather
- * than guessed.
+ * than guessed. bin/bisect-fixes later settles those by re-running the
+ * test on commits inside the range, and records the result here.
  */
 final class FixLedger
 {
     /** Methods whose attribution is exact rather than a heuristic. */
-    public const CERTAIN = ['only-commit' => true, 'only-candidate' => true, 'touched-test' => true];
+    public const CERTAIN = [
+        'only-commit' => true, 'only-candidate' => true, 'touched-test' => true, 'bisected' => true,
+    ];
+
+    /** Bump to rebuild existing ledgers from history (2: failure diagnosis). */
+    private const SCHEMA = 2;
 
     private const BAD = ['fail' => true, 'error' => true];
 
@@ -45,12 +51,16 @@ final class FixLedger
     public function __construct(private string $file, private string $repo)
     {
         $this->data = json_decode((string) @file_get_contents($file), true) ?: [];
-        $this->data += ['schema' => 1, 'runs' => [], 'tests' => [], 'fixes' => [], 'commits' => []];
+        if (($this->data['schema'] ?? 0) !== self::SCHEMA) {
+            $this->data = [];
+        }
+        $this->data += ['schema' => self::SCHEMA, 'runs' => [], 'tests' => [], 'fixes' => [], 'commits' => []];
     }
 
+    /** False when there is no ledger yet, or it predates the current schema. */
     public function exists(): bool
     {
-        return is_file($this->file);
+        return (bool) $this->data['runs'];
     }
 
     /**
@@ -106,7 +116,7 @@ final class FixLedger
                 $st = [];
             }
             if (isset(self::BAD[$t['s']])) {
-                $st = ['n' => ($st['n'] ?? 0) + 1, 'sha' => $sha, 'run' => $runId];
+                $st = ['n' => ($st['n'] ?? 0) + 1, 'sha' => $sha, 'run' => $runId, 'd' => $t['d'] ?? null];
             } elseif (($st['n'] ?? 0) >= 2 && $st['sha'] !== $sha) {
                 $key = "$id@$runId";
                 $this->data['fixes'][$key] = [
@@ -116,6 +126,9 @@ final class FixLedger
                     'run' => $runId,
                     'date' => $run['date'] ?? '',
                     'status' => 'pending',
+                    // How the last failure was diagnosed: a deterministic one
+                    // reproduces with the test alone, which is what bisecting needs.
+                    'diag' => $st['d'] ?? null,
                 ] + $this->attribute($id, $st['sha'], $sha);
                 $st = ['fix' => $key];
             } else {
@@ -141,6 +154,26 @@ final class FixLedger
     public function fixes(): array
     {
         return $this->data['fixes'];
+    }
+
+    /**
+     * Record what bisecting a fix found. $result['commit'] names the first
+     * passing commit when it was found; otherwise the result says why not
+     * and the attribution stays as it was.
+     *
+     * @param array{result: string, commit?: string, tested?: array<string, string>} $result
+     */
+    public function setBisect(string $key, array $result): void
+    {
+        $fx = &$this->data['fixes'][$key];
+        $fx['bisect'] = $result;
+        if (isset($result['commit'])) {
+            $this->describe($result['commit']);
+            $fx['method'] = 'bisected';
+            $fx['commits'] = [$result['commit']];
+        } elseif (isset($result['candidates'])) {
+            $fx['commits'] = $result['candidates'];
+        }
     }
 
     /** @return array{author: string, subject: string, pr: ?int, date: string}|null */
@@ -202,7 +235,7 @@ final class FixLedger
     }
 
     /** First-parent commits in (from, to], oldest first; null if not a range on main. */
-    private function range(string $from, string $to): ?array
+    public function range(string $from, string $to): ?array
     {
         $key = "$from..$to";
         if (!array_key_exists($key, $this->ranges)) {

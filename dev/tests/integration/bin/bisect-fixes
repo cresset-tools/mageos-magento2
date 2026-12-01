@@ -1,0 +1,311 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Settle ambiguous fix credits by bisecting.
+ *
+ * The fix ledger (lib/fix-ledger.php) knows a test went green somewhere in
+ * a range of commits; when heuristics can't single one out, this re-runs
+ * the test on commits inside the range until the first passing one is
+ * found, and records it in the ledger.
+ *
+ * Each step is a fresh install in a separate git worktree, which bougie
+ * treats as its own project with its own tenant database, so the nightly
+ * checkout and its slots are never touched: check out the commit, apply
+ * the harness (squashed, as the nightly's rebase would), sync, install a
+ * template, run the tests. About 30 s with MariaDB on tmpfs.
+ *
+ * Only fixes whose failures were diagnosed deterministic are bisected:
+ * those reproduce with the test alone. A context-dependent failure needs
+ * its whole job (minutes per step) and is marked instead. The failing end
+ * is re-checked first, and the passing end whenever it would be the
+ * answer: a test that passes alone at the failing end, or still fails
+ * alone at the passing end, was fixed by the environment (the harness,
+ * services), not by a commit in the range. Steps that
+ * don't build (the harness no longer applies, the install fails) are
+ * skipped like `git bisect skip`, which can leave several candidates.
+ *
+ * Usage: php bin/bisect-fixes --baselines <dir> --worktree <dir>
+ *                             [--upstream <rev>] [--budget <seconds>]
+ * --upstream is the commit the checkout's harness branch sits on
+ * (default mageos/main); --budget bounds the whole run (default 1800).
+ */
+require __DIR__ . '/lib/fix-ledger.php';
+
+$baseDir = $worktree = null;
+$upstream = 'mageos/main';
+$budget = 1800;
+for ($i = 1; $i < $argc; $i++) {
+    switch ($argv[$i]) {
+        case '--baselines': $baseDir  = $argv[++$i]; break;
+        case '--worktree':  $worktree = $argv[++$i]; break;
+        case '--upstream':  $upstream = $argv[++$i]; break;
+        case '--budget':    $budget   = (int) $argv[++$i]; break;
+    }
+}
+if (!$baseDir || !$worktree) {
+    fwrite(STDERR, "usage: bisect-fixes --baselines <dir> --worktree <dir> [--upstream <rev>] [--budget <seconds>]\n");
+    exit(2);
+}
+$deadline = time() + $budget;
+$repo = dirname(__DIR__, 4);
+
+$ledger = new FixLedger("$baseDir/fixes.json", $repo);
+if (!$ledger->exists()) {
+    fwrite(STDERR, "no fix ledger yet; generate-report creates it\n");
+    exit(0);
+}
+
+// ---- work list -------------------------------------------------------------------
+// Grouped by range: tests fixed in the same range usually share the fix,
+// and one install per commit serves them all. Newest ranges first.
+$groups = [];
+foreach (array_reverse($ledger->fixes(), true) as $key => $fx) {
+    if ($fx['status'] !== 'confirmed' || $fx['method'] !== 'ambiguous' || isset($fx['bisect'])) {
+        continue;
+    }
+    if (($fx['diag'] ?? null) !== 'deterministic') {
+        // Failures from before diagnose-failures existed have no diagnosis.
+        $ledger->setBisect($key, ['result' => isset($fx['diag']) ? 'needs-suite' : 'undiagnosed']);
+        continue;
+    }
+    $groups[$fx['from'] . '..' . $fx['sha']][$key] = $fx['test'];
+}
+$ledger->save();
+if (!$groups) {
+    echo "bisect-fixes: nothing to bisect\n";
+    exit(0);
+}
+
+// ---- shell ----------------------------------------------------------------------
+// This script runs under the nightly checkout's `bougie run`, whose
+// environment points at that project's tenant. Steps run bougie in the
+// worktree, so give them an environment without the outer project in it.
+$env = [];
+foreach (getenv() as $k => $v) {
+    if (!str_starts_with($k, 'BOUGIE_') && $k !== 'PHP_INI_SCAN_DIR') {
+        $env[$k] = $v;
+    }
+}
+$env['PATH'] = implode(':', array_filter(
+    explode(':', $env['PATH'] ?? '/usr/bin:/bin'),
+    fn (string $p): bool => !str_contains($p, '/vendor/bougie/bin')
+));
+$sh = function (string $cmd, ?string $cwd = null) use ($env, $worktree): array {
+    $p = proc_open(['sh', '-c', $cmd . ' 2>&1'], [1 => ['pipe', 'w']], $pipes, $cwd ?? $worktree, $env);
+    $out = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    return [proc_close($p), (string) $out];
+};
+$q = 'escapeshellarg';
+
+// ---- worktree -------------------------------------------------------------------
+[$rc, $patch] = $sh('git diff ' . $q($upstream) . ' HEAD', $repo);
+if ($rc !== 0) {
+    fwrite(STDERR, "bisect-fixes: cannot diff the harness against $upstream\n$patch");
+    exit(1);
+}
+$patchFile = tempnam(sys_get_temp_dir(), 'harness') . '.diff';
+file_put_contents($patchFile, $patch);
+if (!is_dir($worktree)) {
+    $sh('git worktree prune', $repo);
+    [$rc, $out] = $sh('git worktree add -q --detach ' . $q($worktree) . ' ' . $q($upstream), $repo);
+    if ($rc !== 0) {
+        fwrite(STDERR, "bisect-fixes: cannot create the worktree\n$out");
+        exit(1);
+    }
+}
+// `bougie ext add` in a never-synced directory resolves the wrong project;
+// sync first.
+[$rc, $out] = $sh('bougie sync -q && bougie service up -q');
+[, $tenant] = $sh("bougie run -- sh -c 'echo \$BOUGIE_SERVICE_MARIADB_DATABASE'");
+$tenant = trim($tenant);
+if ($rc !== 0 || !preg_match('/^\w+$/', $tenant)) {
+    fwrite(STDERR, "bisect-fixes: worktree environment failed\n$out");
+    exit(1);
+}
+
+// ---- one step: install a commit, run tests ----------------------------------------
+/**
+ * @param list<string> $tests
+ * @return array<string, string>|null test id => pass|fail|unknown; null if
+ *         the commit could not be built
+ */
+$step = function (string $commit, array $tests) use ($sh, $q, $patchFile, $tenant, $worktree): ?array {
+    $t0 = time();
+    $it = "$worktree/dev/tests/integration";
+    foreach ([
+        'git reset -q --hard && git clean -qfd',
+        'git checkout -q --detach ' . $q($commit),
+        'git apply --3way --whitespace=nowarn ' . $q($patchFile),
+        'bougie sync -q && bougie ext add -q imagick',
+        "echo 'DROP DATABASE IF EXISTS `$tenant`; CREATE DATABASE `$tenant` CHARACTER SET utf8mb4"
+            . " COLLATE utf8mb4_unicode_ci;' | bougie service exec mariadb -- --user=\"\$(id -un)\"",
+        'rm -rf dev/tests/integration/tmp/sandbox-* generated/code generated/metadata',
+    ] as $cmd) {
+        [$rc, $out] = $sh($cmd);
+        if ($rc !== 0) {
+            echo "  $commit: step failed: $cmd\n" . preg_replace('/^/m', '    ', trim($out)) . "\n";
+            return null;
+        }
+    }
+    // The same template install as the nightly's.
+    $sh('bougie run -- timeout 1200 php ../../../vendor/bin/phpunit -c phpunit-parallel.xml'
+        . ' testsuite/Magento/Directory/Model/CurrencyConfigTest.php', $it);
+    $envPhp = glob("$it/tmp/sandbox-0-*/etc/env.php")[0] ?? null;
+    if (!$envPhp) {
+        echo "  $commit: install failed\n";
+        return null;
+    }
+    $e = include $envPhp;
+    $e['downloadable_domains'] = ['localhost', 'example.com', 'www.example.com'];
+    file_put_contents($envPhp, "<?php\nreturn " . var_export($e, true) . ";\n");
+
+    $byFile = [];
+    foreach ($tests as $id) {
+        [$class, $name] = explode('::', $id, 2);
+        $byFile['testsuite/' . str_replace('.', '/', $class) . '.php'][] = preg_replace('/ with data set .*$/s', '', $name);
+    }
+    $seen = [];
+    foreach ($byFile as $file => $methods) {
+        if (!is_file("$it/$file")) {
+            continue;
+        }
+        $junit = "$it/tmp/bisect.junit.xml";
+        @unlink($junit);
+        $sh('bougie run -- timeout 900 php ../../../vendor/bin/phpunit -c phpunit-parallel.xml'
+            . ' --log-junit ' . $q($junit) . ' --filter ' . $q('/::(?:' . implode('|', array_unique($methods)) . ')(?:\s|$)/')
+            . ' ' . $q($file), $it);
+        $xml = @simplexml_load_file($junit);
+        foreach ($xml ? $xml->xpath('//testcase') : [] as $case) {
+            $seen[(string) $case['classname'] . '::' . (string) $case['name']] =
+                isset($case->failure) || isset($case->error) ? 'fail' : (isset($case->skipped) ? 'unknown' : 'pass');
+        }
+    }
+    $r = [];
+    foreach ($tests as $id) {
+        $r[$id] = $seen[$id] ?? 'unknown';
+    }
+    $counts = [];
+    foreach (array_count_values($r) as $status => $n) {
+        $counts[] = "$n $status";
+    }
+    echo "  $commit: " . implode(', ', $counts) . ' (' . (time() - $t0) . "s)\n";
+    return $r;
+};
+
+// ---- bisect ----------------------------------------------------------------------
+$lastStep = 60;
+$outOfTime = fn (): bool => time() + $lastStep > $deadline;
+foreach ($groups as $range => $keys) {
+    [$from, $to] = explode('..', $range);
+    $commits = $ledger->range($from, $to);
+    if ($commits === null) {
+        foreach ($keys as $key => $id) {
+            $ledger->setBisect($key, ['result' => 'not-on-main']);
+        }
+        continue;
+    }
+    if ($outOfTime()) {
+        echo "bisect-fixes: out of time, the rest waits for the next run\n";
+        break;
+    }
+    echo "bisect-fixes: $range (" . count($commits) . ' commits, ' . count($keys) . " tests)\n";
+    // Points: 0 is the last failing commit, the last one the first passing.
+    $points = array_merge([$from], $commits);
+    $cache = [];
+    $eval = function (int $i) use (&$cache, &$lastStep, $points, $step, $keys): ?array {
+        if (!array_key_exists($i, $cache)) {
+            $t = time();
+            $cache[$i] = $step($points[$i], array_values($keys));
+            $lastStep = max(30, time() - $t);
+        }
+        return $cache[$i];
+    };
+    $start = $eval(0);
+    if ($start === null) {
+        foreach ($keys as $key => $id) {
+            $ledger->setBisect($key, ['result' => 'broken']);
+        }
+        $ledger->save();
+        continue;
+    }
+    // lo: last point known failing; hi: first known passing.
+    $state = [];
+    foreach ($keys as $key => $id) {
+        if ($start[$id] === 'fail') {
+            $state[$key] = ['lo' => 0, 'hi' => count($points) - 1, 'skip' => []];
+        } else {
+            $ledger->setBisect($key, ['result' => $start[$id] === 'pass' ? 'not-reproducible' : 'broken']);
+        }
+    }
+    $timedOut = false;
+    while (true) {
+        // The first test still open picks the next commit; every open test
+        // then learns from that commit's results.
+        $mid = null;
+        foreach ($state as $key => $s) {
+            $open = array_values(array_filter(
+                range($s['lo'] + 1, $s['hi'] - 1),
+                fn (int $i): bool => $s['hi'] - $s['lo'] > 1 && !isset($s['skip'][$i])
+            ));
+            if ($open) {
+                usort($open, fn ($a, $b) => abs($a - ($s['lo'] + $s['hi']) / 2) <=> abs($b - ($s['lo'] + $s['hi']) / 2));
+                $mid = $open[0];
+                break;
+            }
+        }
+        if ($mid === null) {
+            break;
+        }
+        if ($outOfTime()) {
+            $timedOut = true;
+            break;
+        }
+        $r = $eval($mid);
+        foreach ($state as $key => &$s) {
+            if ($mid <= $s['lo'] || $mid >= $s['hi']) {
+                continue;
+            }
+            match ($r[$keys[$key]] ?? 'unknown') {
+                'pass' => $s['hi'] = $mid,
+                'fail' => $s['lo'] = $mid,
+                default => $s['skip'][$mid] = true,
+            };
+        }
+        unset($s);
+    }
+    // The passing end is only known to pass inside the nightly's job. When
+    // the answer would be that end, check it passes alone too: if it still
+    // fails there, the fix was in the environment (often our harness), and
+    // crediting the range's last commit would be wrong.
+    $last = count($points) - 1;
+    foreach ($state as $key => $s) {
+        if ($s['hi'] === $last && $s['hi'] - $s['lo'] === 1 && !$timedOut) {
+            if ($outOfTime()) {
+                $timedOut = true;
+                break;
+            }
+            if ((($eval($last) ?? [])[$keys[$key]] ?? 'unknown') !== 'pass') {
+                $state[$key]['alone'] = 'fails';
+            }
+        }
+    }
+    if ($timedOut) {
+        echo "bisect-fixes: out of time, the rest waits for the next run\n";
+        break;
+    }
+    $tested = [];
+    foreach ($cache as $i => $r) {
+        $tested[$points[$i]] = $r === null ? 'broken' : implode(',', array_unique($r));
+    }
+    foreach ($state as $key => $s) {
+        $ledger->setBisect($key, isset($s['alone'])
+            ? ['result' => 'not-reproducible', 'tested' => $tested]
+            : ($s['hi'] - $s['lo'] === 1
+            ? ['result' => 'found', 'commit' => $points[$s['hi']], 'tested' => $tested]
+            : ['result' => 'narrowed', 'candidates' => array_slice($points, $s['lo'] + 1, $s['hi'] - $s['lo']), 'tested' => $tested]));
+    }
+    $ledger->save();
+}
+$ledger->save();
+@unlink($patchFile);
